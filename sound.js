@@ -1,115 +1,246 @@
-let ac,
-  mix,
-  music,
-  sfx,
-  noise,
-  next,
-  beat = 0,
-  mode = '',
-  last = 0
+// Long-form cues play on the audio clock, independently of render frame rate.
+export const cues = {
+  horizon: ['星路の彼方', 80, 50],
+  ascent: ['蒼穹を裂く', 132, 50],
+  prism: ['鏡面回廊', 144, 52],
+  eclipse: ['侵食の鼓動', 150, 48],
+  origin: ['最後の帰還信号', 156, 50],
+  return: ['翼を二度', 72, 50],
+}
+let ac, master, music, sfx, noise, engine, filter, delay, active, requested, chosen, beat, duck
+const last = {},
+  buffers = new Map()
 export function volume(cfg) {
   if (!ac) return
-  mix.gain.value = cfg.vol * 0.01 * (cfg.mute ? 0 : 1)
-  music.gain.value = cfg.music * 0.01
-  sfx.gain.value = cfg.sfx * 0.01
+  master.gain.setTargetAtTime(cfg.mute ? 0 : cfg.vol * 0.01, ac.currentTime, 0.025)
+  music.gain.setTargetAtTime(cfg.music * 0.01, ac.currentTime, 0.02)
+  sfx.gain.setTargetAtTime(cfg.sfx * 0.01, ac.currentTime, 0.02)
+}
+function gain(out, v = 1) {
+  const node = ac.createGain()
+  node.gain.value = v
+  node.connect(out)
+  return node
 }
 export function init(cfg) {
-  if (!ac && window.AudioContext) {
+  if (!window.AudioContext) return
+  if (!ac) {
     ac = new AudioContext()
-    mix = ac.createGain()
-    mix.connect(ac.destination)
-    music = ac.createGain()
-    music.connect(mix)
-    sfx = ac.createGain()
-    sfx.connect(mix)
-    noise = ac.createBuffer(1, ac.sampleRate, ac.sampleRate)
-    const row = noise.getChannelData(0)
-    for (let i = 0; i < row.length; i++) row[i] = Math.random() * 2 - 1
-    next = ac.currentTime
+    const limiter = ac.createDynamicsCompressor()
+    limiter.threshold.value = -9
+    limiter.ratio.value = 8
+    limiter.attack.value = 0.004
+    limiter.connect(ac.destination)
+    master = gain(limiter)
+    music = gain(master)
+    sfx = gain(master)
+    filter = ac.createBiquadFilter()
+    filter.frequency.value = 18000
+    filter.connect(music)
+    duck = gain(filter)
+    delay = ac.createDelay()
+    delay.delayTime.value = 0.21
+    const damp = ac.createBiquadFilter()
+    damp.frequency.value = 2700
+    delay.connect(damp)
+    damp.connect(gain(delay, 0.26))
+    damp.connect(gain(sfx, 0.23))
+    noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate)
+    const samples = noise.getChannelData(0)
+    for (let i = 0; i < samples.length; i++) samples[i] = Math.random() * 2 - 1
+    const air = ac.createBufferSource(),
+      low = ac.createBiquadFilter()
+    air.buffer = noise
+    air.loop = true
+    low.frequency.value = 165
+    engine = gain(sfx, 0)
+    air.connect(low)
+    low.connect(engine)
+    air.start()
   }
-  if (ac?.state === 'suspended') ac.resume()
+  if (ac.state === 'suspended') ac.resume()
   volume(cfg)
 }
-function tone(hz, end, length, amp, type = 'sine', bus = sfx, time = ac.currentTime, attack = 0.008) {
-  const osc = type === 'noise' ? ac.createBufferSource() : ac.createOscillator(),
-    e = ac.createGain()
-  if (type === 'noise') {
-    osc.buffer = noise
-    osc.loop = true
-    osc.playbackRate.value = hz
-  } else {
-    osc.type = type
-    osc.frequency.setValueAtTime(hz, time)
-    osc.frequency.exponentialRampToValueAtTime(end, time + length)
+async function transition(name) {
+  requested = name
+  try {
+    if (!buffers.has(name)) {
+      const payload = document.getElementById('cue-' + name)?.textContent
+      const bytes = payload
+        ? Uint8Array.from(atob(payload), (x) => x.charCodeAt(0)).buffer
+        : await (await fetch('/score/' + name + '.ogg')).arrayBuffer()
+      const data = await ac.decodeAudioData(bytes)
+      if (buffers.size >= 3) buffers.delete(buffers.keys().next().value)
+      buffers.set(name, data)
+    }
+    if (requested !== name) return
+    const start = ac.currentTime + 0.045
+    if (active) {
+      active.level.gain.cancelScheduledValues(start)
+      active.level.gain.setTargetAtTime(0, start, 0.19)
+      active.src.stop(start + 1.3)
+    }
+    const src = ac.createBufferSource(),
+      level = gain(duck, 0)
+    src.buffer = buffers.get(name)
+    src.loop = true
+    src.connect(level)
+    level.gain.setTargetAtTime(0.92, start, 0.21)
+    src.start(start)
+    active = { name, src, level, start }
+    beat = -1
+  } catch (error) {
+    console.warn('BGM', name, error)
+    if (requested === name) window.dispatchEvent(new Event('score-error'))
   }
-  e.gain.setValueAtTime(0.0001, time)
-  e.gain.exponentialRampToValueAtTime(amp, time + attack)
-  e.gain.exponentialRampToValueAtTime(0.0001, time + length)
-  osc.connect(e)
-  e.connect(bus)
-  osc.start(time)
-  osc.stop(time + length + 0.02)
 }
-export function sound(type) {
-  if (!ac) return
-  if (type === 'fire' && ac.currentTime - last < 0.1) return
-  if (type === 'fire') last = ac.currentTime
-  const data = {
-    click: [650, 1150, 0.12, 0.13],
-    fire: [790, 100, 0.14, 0.065, 'triangle'],
-    missile: [0.6, 1, 0.45, 0.08, 'noise'],
-    kill: [0.12, 1, 0.52, 0.28, 'noise'],
-    damage: [88, 33, 0.32, 0.25, 'sawtooth'],
-    gem: [1360, 2110, 0.29, 0.17],
-    guard: [240, 850, 0.55, 0.14],
-    boost: [0.22, 1, 0.58, 0.12, 'noise'],
-    alert: [430, 400, 0.24, 0.14, 'square'],
-    boom: [0.065, 1, 1.5, 0.56, 'noise'],
-    boss: [134, 34, 2, 0.24, 'sawtooth'],
-    wave: [1400, 40, 1, 0.3],
-    charge: [840, 65, 0.6, 0.22, 'triangle'],
-    drive: [110, 1760, 1, 0.25],
-    lock: [1170, 1170, 0.08, 0.09],
+function voice(
+  freq,
+  to,
+  duration,
+  vol,
+  type = 'sine',
+  pan = 0,
+  at = ac.currentTime,
+  echo = false,
+  bus = sfx,
+) {
+  const src = type === 'noise' ? ac.createBufferSource() : ac.createOscillator()
+  const position = ac.createStereoPanner()
+  position.pan.value = Math.max(-1, Math.min(1, pan))
+  position.connect(bus)
+  const level = gain(position, 0.00001)
+  if (echo) position.connect(delay)
+  if (type === 'noise') {
+    src.buffer = noise
+    src.loop = true
+    const low = ac.createBiquadFilter()
+    low.frequency.setValueAtTime(freq, at)
+    low.frequency.exponentialRampToValueAtTime(to, at + duration)
+    src.connect(low)
+    low.connect(level)
+  } else {
+    src.type = type
+    src.frequency.setValueAtTime(freq, at)
+    src.frequency.exponentialRampToValueAtTime(to, at + duration)
+    src.connect(level)
   }
-  if (data[type]) tone(...data[type])
+  level.gain.setValueAtTime(0.00001, at)
+  level.gain.exponentialRampToValueAtTime(vol, at + 0.006)
+  level.gain.exponentialRampToValueAtTime(0.00001, at + duration)
+  src.start(at)
+  src.stop(at + duration + 0.01)
+}
+function hz(n) {
+  return 440 * 2 ** ((n - 69) / 12)
+}
+export function sound(type, point, weapon = 0) {
+  if (!ac) return
+  const t = ac.currentTime,
+    pan = (point?.x || 0) / 16
+  if (t - (last[type] ?? -1) < (type === 'fire' ? 0.075 : type === 'kill' ? 0.06 : 0.035)) return
+  last[type] = t
+  const root = cues[active?.name || 'horizon'][2]
+  const note = (key, i = 0, vol = 0.088) =>
+    voice(hz(root + key), hz(root + key), 0.65, vol, 'sine', pan, t + i * 0.078, true)
+  if (type === 'kill' || type === 'boom' || type === 'damage') {
+    const big = type === 'boom'
+    voice(big ? 132 : 205, 33, big ? 1.47 : 0.56, big ? 0.52 : 0.29, 'sine', pan)
+    voice(5300, 120, big ? 1.98 : 0.61, big ? 0.53 : 0.34, 'noise', pan, t, true)
+    voice(635, 65, 0.15, 0.075, 'triangle', pan)
+    if (big) {
+      voice(2600, 80, 1.53, 0.53, 'noise', pan, t + 0.28)
+      duck.gain.setTargetAtTime(0.38, t, 0.012)
+      duck.gain.setTargetAtTime(1, t + 0.24, 0.32)
+    }
+  } else if (type === 'charging') {
+    voice(206, 1244, 1.42, 0.082, 'sine', pan, t, true)
+  } else if (type === 'ready') {
+    note(31, 0, 0.057)
+    note(38, 1, 0.045)
+  } else if (type === 'hit') {
+    voice(4600, 1110, 0.087, 0.077, 'noise', pan)
+    voice(999, 271, 0.078, 0.043, 'sine', pan)
+  } else if (type === 'detonate') {
+    voice(132, 41, 0.575, 0.21, 'sine', pan)
+    voice(1350, 135, 0.42, 0.25, 'noise', pan, t, true)
+  } else if (type === 'fire' || type === 'charge') {
+    const charged = type === 'charge'
+    const [from, to, length] = charged
+      ? [1680, 77, 0.64]
+      : [
+          [860, 113, 0.185],
+          [542, 142, 0.137],
+          [1135, 216, 0.26],
+          [1960, 63, 0.453],
+          [1372, 580, 0.169],
+          [681, 56, 0.31],
+          [1148, 442, 0.21],
+        ][weapon]
+    voice(from, to, length, 0.104, weapon === 4 ? 'sine' : 'triangle', pan)
+    voice(from * 3, 480, 0.092, 0.112, 'noise', pan)
+    voice(182, 81, 0.13, 0.07, 'sine', pan)
+    if (charged || weapon === 3) voice(121, 37, 0.62, 0.254, 'sine', pan, t + 0.017, true)
+    if (weapon === 2 || weapon === 6)
+      for (const side of [-1, 1])
+        voice(from * (1 + 0.23 * side), to * 1.5, length, 0.047, 'sine', pan + side * 0.37, t + 0.012)
+  } else if (type === 'gem' || type === 'lock' || type === 'click') {
+    note(type === 'gem' ? 31 : type === 'lock' ? 24 : 19, 0, 0.063)
+    if (type === 'gem') note(36, 1, 0.05)
+  } else if (['rescue', 'perfect', 'drive', 'clear'].includes(type)) {
+    ;[12, 19, 26, 27, 31].forEach((n, i) => note(n, i, 0.145))
+    voice(136, 940, 0.87, 0.13, 'triangle', pan, t, true)
+  } else if (type === 'alert' || type === 'boss' || type === 'elite') {
+    voice(604, 456, 0.24, 0.103, 'triangle', pan)
+    voice(604, 456, 0.24, 0.09, 'triangle', pan, t + 0.15)
+    if (type !== 'alert') voice(153, 29, 1.56, 0.27, 'sawtooth', 0, t, true)
+  } else if (type === 'guard' || type === 'wave') {
+    voice(235, 1720, 0.72, 0.15, 'sine', pan, t, true)
+    voice(140, 31, 1, 0.33)
+  } else if (type === 'missile' || type === 'boost') {
+    voice(3000, 175, 0.8, 0.24, 'noise', pan)
+    voice(265, 42, 0.65, 0.13, 'triangle', pan)
+  }
+}
+export function audition(name) {
+  chosen = name
 }
 export function score(page, c, f) {
-  if (!ac || ac.state !== 'running') return
+  if (!ac) return
   const fight = page === 'battle',
-    boss = fight && f.core,
-    drive = fight && f.timer('drive')
-  const id = page + c + (boss ? f.stage : '') + drive
-  if (mode !== id) {
-    mode = id
-    beat = 0
-    next = ac.currentTime + 0.02
-  }
-  const root = 55 * 2 ** (([0, 3, -2, 5, 1, -4, 7, 2, -1, 4, 6, 0][c] + (boss ? f.stage + 2 : 0)) / 12)
-  const step = 15 / (fight ? (boss ? 144 + c + f.stage * 7 : 118 + c * 2) + (drive ? 25 : 0) : 76)
-  if (next < ac.currentTime) next = ac.currentTime
-  while (next < ac.currentTime + 0.17) {
-    const b = beat++,
-      chord = (page === 'ending' ? [0, 7, 9, 5] : boss ? [0, 1, -4, -2] : [0, -4, 3, -2])[
-        Math.floor(b / 16) % 4
-      ]
-    const bass = root * 2 ** (chord / 12),
-      notes = page === 'ending' ? [0, 4, 7, 11, 12, 16] : [0, 3, 7, 10, 12, 15]
-    if (b % 16 === 0)
-      for (const i of [0, 1, 2, 4]) {
-        let h = bass * 2 ** (notes[i] / 12) * 2
-        tone(h, h * 1.006, step * 27, 0.105, 'triangle', music, next, step * 3)
-      }
-    if (b % (fight ? 2 : 4) === 0) {
-      const hz = bass * 4 * 2 ** (notes[(Math.floor(b / 2) * ((c % 4) + 1) + Math.floor(b / 8) + c) % 6] / 12)
-      tone(hz, hz, step * 5, 0.084, 'sine', music, next)
-    }
-    if (fight) {
-      if (b % 4 === 0 || (boss && b % 8 === 3)) tone(142, 35, 0.27, 0.42, 'sine', music, next)
-      if (b % 8 === 4) tone(0.8, 1, 0.16, 0.11, 'noise', music, next)
-      if (b % 2 === 0) tone(bass, bass, 0.2, 0.15, 'triangle', music, next)
-      if (drive || boss) tone(1, 1, 0.048, 0.05, 'noise', music, next)
-      if (b % 8 === 0) tone(0.05, 1, step * 12, 0.05, 'noise', music, next, 0.22)
-    }
-    next += step
+    boss = fight && f.core
+  const name =
+    page === 'archive' && chosen
+      ? chosen
+      : page === 'ending' || page === 'clear' || page === 'results'
+        ? 'return'
+        : (fight || page === 'pause' || page === 'photo') && f
+          ? f.core
+            ? c === 11
+              ? 'origin'
+              : 'eclipse'
+            : [2, 4, 6, 8, 9, 10].includes(c)
+              ? 'prism'
+              : 'ascent'
+          : 'horizon'
+  if (requested !== name) transition(name)
+  const t = ac.currentTime
+  engine.gain.setTargetAtTime(fight ? 0.22 * f.speed : 0, t, 0.1)
+  filter.frequency.setTargetAtTime(
+    page === 'pause' || page === 'photo' ? 720 : fight && f.timer('slow') ? 2400 : 18000,
+    t,
+    0.08,
+  )
+  if (!active || !fight) return
+  const [, bpm, root] = cues[active.name],
+    step = 30 / bpm
+  const i = Math.ceil((t - active.start) / step)
+  if (i <= beat || i < 0) return
+  beat = i
+  const at = active.start + i * step
+  if (f.timer('drive') || f.timer('focus') || (boss && f.stage >= 1)) {
+    const n = hz(root + [12, 19, 24, 26, 27, 26, 19, 15][i % 8])
+    voice(n, n, 0.29, 0.063, 'triangle', 0.61 * Math.sin(i), at, false, music)
+    if (i % 4 === 0) voice(133, 44, 0.32, 0.19, 'sine', 0, at, false, music)
   }
 }

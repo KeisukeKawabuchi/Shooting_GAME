@@ -7,6 +7,7 @@ b = p.chromium.launch(executable_path=shutil.which("chromium"), args=["--enable-
 page = b.new_page(viewport=dict(width=1100, height=640))
 errors = []
 page.on("pageerror", lambda e: errors.append(str(e)))
+page.on("console", lambda msg: errors.append(msg.text) if msg.type=="error" else None)
 page.set_default_timeout(120000)
 # Access state in a test-only module response. Keep game timing, simulation and UI handlers intact.
 def expose(route):

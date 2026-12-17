@@ -1,6 +1,7 @@
-import { chapters, equipment, performanceOf } from './data.js'
+import { chapters, enemyNames, equipment, performanceOf } from './data.js'
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v))
 export const duration = 264
+export const scrambleTime = 90
 const sin = Math.sin,
   cos = Math.cos,
   tau = Math.PI * 2
@@ -19,6 +20,9 @@ export const report = () => ({
   dodge: 0,
   items: 0,
   escort: 100,
+  rescues: 0,
+  perfect: 0,
+  elites: 0,
 })
 export function result(r, c) {
   const accuracy = Math.min(100, Math.round((r.hits * 100) / Math.max(1, r.shots)))
@@ -76,10 +80,13 @@ export class Flight {
       drive: 0,
       bank: 0,
     }
-    this.events = []
+    this.nextPod = this.t + 15
+    this.nextElite = mode === 'scramble' ? 5 : this.t + 31
+
     this.objects = []
     this.shots = []
     this.pool = []
+    this.serial = 0
     this.clock = 0
     this.speed = 1
     this.combo = 0
@@ -130,6 +137,7 @@ export class Flight {
   hurt(a, n) {
     if (a.dead || a.protected) return
     a.flash = 0.09
+    if (a.type === 'enemy' && a.kind !== 15 && this.warden(a)) n *= 0.35
     a.hp -= n
     if (a.hp > 0) return
     a.dead = true
@@ -152,6 +160,14 @@ export class Flight {
     )
     if (a.type === 'enemy') {
       this.r.kills++
+      if (a.elite) {
+        this.r.elites++
+        this.reward(65)
+        this.r.score += 1300
+        this.emit('boom', a)
+        this.say('精鋭撃破　 /　 +65 AC', 1.8)
+      }
+      if (a.kind === 13 && a.z > 10) this.deploy(a)
       if (this.mode === 'endless' && this.r.kills % 15 === 0) this.factor *= 1.055
     }
     if (a.type === 'box') {
@@ -171,6 +187,11 @@ export class Flight {
     const len = dist(a, b) || 1
     const o = this.pool.pop() || {}
     Object.assign(o, at(a.x, a.y, a.z), {
+      serial: ++this.serial,
+      ox: a.x,
+      oy: a.y,
+      oz: a.z,
+      lane: 0,
       vx: ((b.x - a.x) * v) / len,
       vy: ((b.y - a.y) * v) / len,
       vz: ((b.z - a.z) * v) / len,
@@ -203,6 +224,23 @@ export class Flight {
       this.emit('guard')
     }
     if ((k[6] || k[7]) && !this.timer('evade')) {
+      if (
+        this.shots.some(
+          (o) =>
+            o.hostile &&
+            o.z >= p.z &&
+            dist(o, p) < 4.8 &&
+            o.vz < 0 &&
+            Math.hypot(o.x - p.x, o.y - p.y) < 2.35,
+        )
+      ) {
+        cd.focus = 1.8
+        this.r.perfect++
+        this.r.score += 500
+        p.energy = Math.min(st[9], p.energy + 20)
+        this.reward(14)
+        this.emit('perfect', p)
+      }
       this.dir = k[6] ? -1 : 1
       cd.roll = 0.42
       cd.evade = 1.05
@@ -215,8 +253,8 @@ export class Flight {
     this.speed += (v - this.speed) * dt * 7
     this.travel += this.speed * dt * 17
     if (this.core) p.z = clamp(p.z + dt * (boosted ? 14 : k[5] ? -14 : 0), -6, 22)
-    const dx = +!!k[3] - !!k[2],
-      dy = (+!!k[0] - !!k[1]) * (this.s.settings.invert ? -1 : 1)
+    const dx = Number(k[3] || 0) - Number(k[2] || 0),
+      dy = (Number(k[0] || 0) - Number(k[1] || 0)) * (this.s.settings.invert ? -1 : 1)
     const speed = st[7] * (this.timer('drive') ? 1.55 : 1) * (boosted ? 1.2 : 1)
     const gravity = this.env === 5 || (this.env === 11 && this.stage === 2)
     p.x = clamp(
@@ -231,7 +269,7 @@ export class Flight {
     if (!this.timer('regen')) p.shield = Math.min(st[5], p.shield + dt * st[6])
   }
   targetable(a) {
-    return !a.dead && !a.protected && a.z > this.p.z + 1 && !['gem', 'gate', 'route'].includes(a.type)
+    return !a.dead && !a.protected && a.z > this.p.z + 1 && !['gem', 'gate', 'route', 'pod'].includes(a.type)
   }
   attack(dt, k, aim) {
     const { p, cd, st, objects, s, gear } = this
@@ -239,7 +277,7 @@ export class Flight {
     const cost = (a) =>
       aim
         ? Math.hypot(a.x - aim.x(a.z), a.y - aim.y(a.z)) / (a.z - p.z + 17)
-        : a.z * 0.01 + (a.type === 'rock' ? 0.4 : a.type === 'turret' ? -0.2 : 0)
+        : a.z * 0.01 - (a.kind === 15 ? 0.65 : 0) + (a.type === 'rock' ? 0.4 : a.type === 'turret' ? -0.2 : 0)
     list.sort((a, b) => cost(a) - cost(b))
     this.lock = this.timer('jam') ? list.find((a) => !a.dim) : list[0]
     const b =
@@ -247,7 +285,12 @@ export class Flight {
         ? at(aim.x(p.z + 80), aim.y(p.z + 80), p.z + 80)
         : this.lock || at(p.x, p.y, p.z + 80)
     this.aim = b
-    if (k[12]) this.charge = Math.min(1, this.charge + dt)
+    if (k[12]) {
+      const prev = this.charge
+      this.charge = Math.min(1, prev + dt)
+      if (prev <= 0.3 && this.charge > 0.3) this.emit('charging', p)
+      if (prev < 1 && this.charge === 1) this.emit('ready', p)
+    }
     const charged = !k[12] && this.charge > 0.3
     if (
       (charged || (k[10] && (aim || this.lock) && !k[12] && !this.timer('gun'))) &&
@@ -255,7 +298,7 @@ export class Flight {
     ) {
       const id = s.eq[0],
         g = gear[0],
-        drive = this.timer('drive')
+        drive = this.timer('drive') || this.timer('focus')
       cd.gun = ((g[3] * 8) / st[1]) * (drive ? 0.62 : 1)
       p.energy -= g[4]
       const n =
@@ -269,10 +312,11 @@ export class Flight {
         const dest = at(b.x + i * 2.2 + (b.mx || 0) * lead, b.y + (b.my || 0) * lead, b.z)
         this.fire(p, dest, speed, n, charged ? 'charge' : 'laser', {
           limit: g[2],
+          lane: i,
           pierce: charged || id === 5,
         })
       }
-      this.emit(charged ? 'charge' : 'fire', p)
+      this.emit(charged ? 'charge' : 'fire', p, id)
     }
     if (!k[12]) this.charge = 0
     if (k[11] && !this.timer('missile') && p.energy >= gear[1][4] && list.length) {
@@ -285,6 +329,7 @@ export class Flight {
         const t = list[i % list.length]
         this.fire(at(p.x + (i % 2 ? 1 : -1), p.y, p.z), t, 48 + st[10] * 0.3, g[1] * st[10], 'missile', {
           target: t,
+          lane: i % 2 ? 1 : -1,
           limit: g[2],
         })
       }
@@ -362,7 +407,14 @@ export class Flight {
           if (o.kind === 'missile' && this.s.eq[1] === 3)
             for (const b of this.objects)
               if (this.targetable(b) && b !== a && dist(a, b) < 8) this.hurt(b, o.n * 0.6)
-          this.emit('hit', a)
+          // Project the visual contact onto the near surface of the collision sphere.
+          const u = clamp((a.z - o.z) / (dz || 1), 0, 1)
+          const ox = o.x + dx * u - a.x,
+            oy = o.y + dy * u - a.y
+          const k = Math.min(1, (a.r * 0.82) / (Math.hypot(ox, oy) || 1))
+          const front = Math.sqrt(Math.max(0, a.r * a.r - k * k * (ox * ox + oy * oy)))
+          this.emit('hit', at(a.x + ox * k, a.y + oy * k, a.z - front - 0.27))
+          if (o.kind === 'missile' || o.kind === 'charge') this.emit('detonate', at(a.x, a.y, a.z - a.r))
           if (o.dead) break
         }
       o.x += dx
@@ -373,6 +425,88 @@ export class Flight {
       if (o.dead) this.pool.push(o)
     }
     this.shots = this.shots.filter((o) => !o.dead)
+  }
+  warden(a) {
+    return this.objects.find((b) => b.kind === 15 && !b.dead && b !== a && dist(a, b) < 17)
+  }
+  deploy(carrier) {
+    if (!this.s.seen.includes(3)) this.s.seen.push(3)
+    for (const side of [-1, 1])
+      this.spawn('enemy', carrier.x + side * 2, carrier.y, carrier.z, 0.94, 13 * this.factor, {
+        kind: 3,
+        fire: 99,
+        side,
+        style: 0,
+        drone: true,
+      })
+  }
+  // One optional rescue and one elite intercept per flight sector.
+  objectives() {
+    if (this.t >= this.nextPod) {
+      const side = Math.floor(this.t / 66) % 2 === 0 ? -1 : 1
+      this.spawn('pod', side * 8, side * 3, 78, 3)
+      this.nextPod += 66
+      this.say('SOS　緑の救命艇に接近して救助', 3.5)
+    }
+    if (this.t >= this.nextElite) {
+      const fast = this.mode === 'scramble'
+      const index = fast ? Math.floor(this.nextElite / 15) : Math.floor(this.t / 66)
+      const kind = 12 + ((index + this.c * 2) % 6)
+      const hp = (180 + this.c * 44) * this.factor
+      this.spawn('enemy', 0, 1, 72, 2.6, hp, {
+        kind,
+        elite: true,
+        fire: 1.85,
+        style: 1,
+        side: index % 2 ? 1 : -1,
+      })
+      if (!this.s.seen.includes(kind)) this.s.seen.push(kind)
+      this.nextElite += fast ? 15 : 66
+      this.emit('elite')
+      this.say('精鋭接近　 /　' + enemyNames[kind], 3, true)
+    }
+  }
+  specialist(a, dt, oldX, oldY) {
+    const { kind: id, age: t, side } = a
+    const p = this.p,
+      angle = t * (id === 12 ? 1.48 : 0.86) + side
+    if (a.elite && t < 10) a.z += dt * 5.4 * this.speed
+    if (id === 12) {
+      a.x = 14 * cos(angle)
+      a.y = 4.8 * sin(angle)
+    } else if (id === 14 || id === 17) {
+      a.x = a.ox + side * 5 * cos(angle * 0.65)
+      a.y = a.oy + sin(angle) * 2.6
+    } else if (id === 16) {
+      a.x = 7 * sin(angle)
+      a.y = 4 * cos(angle)
+    }
+    a.mx = (a.x - oldX) / dt
+    a.my = (a.y - oldY) / dt
+    if (this.timer('emp')) {
+      a.sight = null
+      a.fire = Math.max(a.fire, t + 1)
+      return
+    }
+    if (id === 14 && !a.sight && t >= a.fire - 1.08 && a.z > 10) {
+      a.sight = at(p.x, p.y, p.z)
+      this.emit('alert', a)
+    }
+    if (t < a.fire || a.z < 8 || a.z > 81) return
+    const v = 21 + this.d * 2
+    if (id === 12) {
+      for (let j = -1; j <= 1; j++) this.fire(a, at(p.x + j * 2.3, p.y + j * 1.6, p.z), v + 4, 12, 'red')
+    } else if (id === 14) {
+      for (const k of [1, 0.84, 0.69]) this.fire(a, a.sight || p, 68 * k, 19, 'pink')
+      a.sight = null
+    } else if (id === 16) {
+      for (let j = 0; j < 5; j++) {
+        const theta = t * 1.65 + (j * tau) / 5
+        this.fire(a, at(6 * cos(theta), 5 * sin(theta), p.z), v, 10, 'pink')
+      }
+    } else if (id === 17 && a.z > 22) this.deploy(a)
+    else this.fire(a, p, v, 12, 'red')
+    a.fire = t + (id === 16 ? 0.52 : id === 14 ? 3.5 : 2.45)
   }
   waveSpawn() {
     const { c, d, t } = this,
@@ -386,15 +520,20 @@ export class Flight {
       c === 7 && w % 4 === 3 ? 9 : w % 3 === 0 ? this.env : w % 3 === 1 ? 0 : (w + c) % Math.min(12, c + 3)
     for (let i = 0; i < count; i++) {
       let id = i === 0 ? kind : i === 1 && c > 3 ? (w + 3) % 12 : 0
+      if (w >= 2 && i === 1 && w % 2 === 0) id = 12 + ((w / 2 - 1 + c) % Math.min(6, 2 + c))
+      if (w % 5 === 4 && i >= 2) id = [4, 1, 3, 7, 6][(i + c) % 5]
       const x = (i - (count - 1) / 2) * 4 * side,
         y = sin(w + i * 0.6) * 4
-      const hp = [22, 85, 24, 15, 45, 72, 32, 40, 110, 145, 54, 65][id] * this.factor * (1 + c * 0.065)
+      const hp =
+        [22, 85, 24, 15, 45, 72, 32, 40, 110, 145, 54, 65, 38, 39, 58, 76, 62, 104][id] *
+        this.factor *
+        (1 + c * 0.065)
       const a = this.spawn(
         'enemy',
         x,
         y,
         (w % 4 === 3 && d > 0 ? 65 : 95) + i * 4,
-        id === 9 ? 3 : id === 8 ? 2 : 1.32,
+        id === 9 ? 3 : id === 8 || id >= 13 ? 2 : 1.32,
         hp,
         { kind: id, fire: (w % 4 === 3 ? 1 : 2) + i * 0.27, side, style: w % 4 },
       )
@@ -436,7 +575,26 @@ export class Flight {
         )
       }
   }
+  scramble() {
+    this.t = this.r.time
+    this.objectives()
+    if (this.t >= this.next) {
+      this.waveSpawn()
+      this.next = this.t + (this.t < 30 ? 5 : this.t < 60 ? 4 : 3)
+    }
+    if (this.t >= this.nextGem) {
+      for (let i = 0; i < 7; i++)
+        this.spawn('gem', Math.sin(this.t + i * 0.3) * 8, Math.cos(this.t + i * 0.3) * 5, 60 + i * 3, 0.6)
+      this.nextGem = this.t + 7
+    }
+    if (this.t >= this.nextRock) {
+      this.hazard([0, 1, 4, 6, 10][Math.floor(this.t / 18) % 5])
+      this.nextRock = this.t + 10
+    }
+    if (this.t >= scrambleTime) this.end = 'won'
+  }
   route() {
+    this.objectives()
     const { t, c } = this
     if (this.env === 6 && t % 16 < 4) this.cd.jam = 0.5
     if (t >= this.next) {
@@ -501,6 +659,8 @@ export class Flight {
     this.volley = 0
     this.nextFire = 3
     this.nextRock = 7
+    this.curtainAt = 5.8
+    this.curtain = null
     const hp = (1660 + c * 315 + i * 330) * this.factor
     this.core = this.spawn('core', 0, 0, 68, 3.3, hp, { protected: true })
     const count = [2, 3, 2, 4, 3, 4, 2, 2, 3, 4, 5, 3][c] + (c === 11 ? i : 0)
@@ -526,6 +686,22 @@ export class Flight {
       a.z = core.z - 3
       if (a.generator) a.protected = parts.length > 1
       if (c === 6) a.dim = sin(t * 2 + ang) > 0.3
+    }
+    // Delayed bullet curtains leave a visible passage. Alternate the axis by phase.
+    if ((stage > 0 || c >= 2) && t >= this.curtainAt - 1.65 && !this.curtain) {
+      const vertical = (stage + c + Math.floor(this.curtainAt)) % 2 === 0
+      const axis = vertical ? 'x' : 'y'
+      this.curtain = { axis, opening: p[axis] >= 0 ? (vertical ? -6 : -3) : vertical ? 6 : 3 }
+    }
+    if (this.curtain && t >= this.curtainAt) {
+      const { axis, opening } = this.curtain
+      for (let j = -12; j <= 12; j += 2)
+        for (let k = -6; k <= 6; k += 2) {
+          const a = at(j, k, core.z)
+          if (Math.abs(a[axis] - opening) > 2.5) this.fire(a, at(j, k, p.z), 22 + this.d * 2, 16, 'pink')
+        }
+      this.curtain = null
+      this.curtainAt = t + 10.8 - this.d * 0.52
     }
     // Countermeasures vary by flagship. Crossing a band or changing depth avoids the sweep.
     if (t >= this.nextRock && [1, 2, 3, 4, 6, 8, 10, 11].includes(c)) {
@@ -632,7 +808,8 @@ export class Flight {
         a.my = (a.y - oldY) / dt
         if (Math.abs(a.mx) > 30) a.mx = 0
       }
-      if (t > a.fire && a.z > 6 && a.z < 78 && !this.timer('emp')) {
+      if (id >= 12) this.specialist(a, dt, oldX, oldY)
+      else if (t > a.fire && a.z > 6 && a.z < 78 && !this.timer('emp')) {
         if (id === 7) for (const b of this.objects) if (b.type === 'enemy') b.hp = Math.min(b.max, b.hp + 18)
         if (id === 10 && dist(p, a) < 44) p.energy = Math.max(0, p.energy - 18)
         if (id !== 7 && id !== 3) {
@@ -650,7 +827,17 @@ export class Flight {
       if (a.env === 6) a.dim = sin(a.age * 5) > 0.1
     }
     const d = dist(p, a)
-    if (a.type === 'gem') {
+    if (a.type === 'pod') {
+      if (d < a.r) {
+        a.dead = true
+        this.r.rescues++
+        this.r.score += 1200
+        this.reward(75)
+        this.emit('rescue', a)
+        p.shield = this.st[5]
+        this.say('救助成功　 /　シールド全回復　+75 AC', 2)
+      }
+    } else if (a.type === 'gem') {
       if (d < this.st[12] * (this.timer('drive') ? 3 : 1) + 1) {
         this.r.items++
         this.reward(9)
@@ -694,8 +881,19 @@ export class Flight {
           ? Math.floor(this.t / 22) % 11
           : this.c
     this.move(dt, k)
-    const world = dt * (this.timer('slow') ? 0.32 : this.env === 9 ? 1 + 0.38 * sin(this.clock) : 1)
-    if (this.t >= duration && this.mode !== 'endless') {
+    const world =
+      dt *
+      (this.timer('focus')
+        ? 0.34
+        : this.timer('slow')
+          ? 0.32
+          : this.env === 9
+            ? 1 + 0.38 * sin(this.clock)
+            : 1)
+    if (this.mode === 'scramble') {
+      this.scramble()
+      if (this.end) return
+    } else if (this.t >= duration && this.mode !== 'endless') {
       if (!this.core) {
         this.shots = []
         this.checkpoint = { t: duration, r: { ...this.r }, st: [...this.st] }

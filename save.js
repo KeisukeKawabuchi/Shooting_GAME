@@ -1,4 +1,4 @@
-import { fresh, gear, load } from './data.js'
+import { fresh, gear, load, enemyNames } from './data.js'
 const id = 'astral-vanguard-1'
 export function decode(raw) {
   const a = JSON.parse(raw),
@@ -9,6 +9,7 @@ export function decode(raw) {
     arr(e, 3) && e.every((v, i) => ok(v, gear[i].length - 1)) && load({ eq: e }).every((v) => v <= 13)
   if (
     !ok(a.level, 12) ||
+    (a.arcadeBest !== undefined && !ok(a.arcadeBest)) ||
     !ok(a.ac) ||
     !ok(a.diff, 3) ||
     !ok(a.ng) ||
@@ -21,7 +22,7 @@ export function decode(raw) {
     a.builds.length > 3 ||
     !a.builds.every((e) => e === null || equip(e)) ||
     !Array.isArray(a.seen) ||
-    !a.seen.every((v) => ok(v, 11)) ||
+    !a.seen.every((v) => ok(v, enemyNames.length - 1)) ||
     !Array.isArray(a.scores) ||
     a.scores.length > 12 ||
     !a.scores.every((r) => !r || (ok(r.score) && ['S+', 'S', 'A', 'B', 'C', 'D'].includes(r.grade)))

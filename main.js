@@ -1,7 +1,9 @@
+import { pollPad, navigate } from './controller.js'
 import './style.css'
 import { fresh } from './data.js'
-import { menu } from './graphics.js'
+import { menu, photograph, capture, depthAvailable } from './graphics.js'
 const icons = {
+  bolt: 'M14 2L4 14H11L10 22L20 9H13Z',
   play: 'M6 3L21 12 6 21Z',
   resume: 'M3 12a9 9 0 1 0 3-7L3 8m0-6v6h6m3-2v6l4 2',
   book: 'M12 6Q7 3 2 5V20Q7 18 12 21Q17 18 22 20V5Q17 3 12 6V21',
@@ -25,7 +27,7 @@ function title() {
     '</button><button id="full" aria-label="全画面">' +
     icon('full') +
     '</button></div></div><div class="home"><h1><span>ASTRAL</span><b>VANGUARD</b></h1><div class="tag">星々が沈黙するとき、最後の翼が飛び立つ。</div><div class="nav">' +
-    ['ニューゲーム', 'コンティニュー', 'データベース', '設定']
+    ['ニューゲーム', 'コンティニュー', 'スクランブル', 'データベース', '設定']
       .map(
         (v, i) =>
           '<button data-n="' +
@@ -35,17 +37,18 @@ function title() {
           '" ' +
           (i === 1 && !s.started ? 'disabled' : '') +
           '>' +
-          icon(['play', 'resume', 'book', 'gear'][i]) +
+          icon(['play', 'resume', 'bolt', 'book', 'gear'][i]) +
           v +
           '</button>',
       )
       .join('') +
-    '</div></div><div class="bottom"><div><i></i>SYSTEM ONLINE</div><div>AV – 01　 /　 VER. 1.0.0</div></div>'
+    '</div></div><div class="bottom"><div><i></i>SYSTEM ONLINE</div><div>AV – 01　 /　 VER. 2.2.0</div></div>'
 }
 import {
   chapters,
   crew,
   enemyNames,
+  tactics,
   stats,
   add,
   gear,
@@ -59,7 +62,7 @@ import { read, save, decode } from './save.js'
 import { Flight, result, duration } from './combat.js'
 import { background, battle, ray, effect, ctx } from './graphics.js'
 import { drawHUD } from './hud.js'
-import { init, sound, score, volume } from './sound.js'
+import { init, sound, score, volume, cues, audition } from './sound.js'
 
 let sceneDeadline = 0
 let s,
@@ -68,6 +71,9 @@ let s,
   mode = '',
   f = null,
   angle = [-0.73, 0.38],
+  modelAngle,
+  modelIndex,
+  modelZoom,
   mouse = null,
   held = {},
   drag,
@@ -109,7 +115,7 @@ function show(id) {
   bind = -1
   ctx.clearRect(0, 0, innerWidth, innerHeight)
   back = null
-  if (id !== 'battle' && !['pause', 'lost', 'clear'].includes(id)) background(id === 'title' ? 0 : c)
+  if (id !== 'battle' && !['pause', 'photo', 'lost', 'clear'].includes(id)) background(id === 'title' ? 0 : c)
 }
 function btn(label, fn, cls = '', disabled = false) {
   const i = callbacks.push(fn) - 1
@@ -167,9 +173,59 @@ function home() {
           c = Math.min(11, s.level)
           map()
         },
+        scrambleBrief,
         () => archive(home),
         () => settings(home),
       ][i]),
+  )
+}
+function scrambleBrief() {
+  show('scramble')
+  panel(
+    head('スクランブル', '90 SEC') +
+      '<h3>緊急迎撃　 /　衛星軌道</h3><p>90秒間で精鋭6機が順次接近。撃破と救助で自己ベストを狙え。固定装備で飛行し、物語の進行や所持 AC は変化しません。</p>' +
+      line('自己ベスト', (s.arcadeBest || 0) + ' PTS') +
+      line('移動　 /　自動射撃', '矢印　 /　' + code(s.settings.keys[10])) +
+      line('追尾弾　 /　ロール', [11, 6, 7].map((i) => code(s.settings.keys[i])).join('　')) +
+      '<p>敵弾を引きつけてロールすると精密回避。緑の救命艇に近づくとシールドが全回復します。</p>' +
+      foot(
+        home,
+        primary('緊急出撃', () => {
+          mode = 'scramble'
+          c = 0
+          start()
+        }),
+      ),
+    'small',
+  )
+}
+function scrambleEnd() {
+  show('scrambleResult')
+  const r = f.r,
+    won = f.end === 'won',
+    total = r.score + (won ? 3000 : 0),
+    best = total > (s.arcadeBest || 0)
+  if (best) {
+    s.arcadeBest = total
+    persist()
+  }
+  if (won) sound('clear')
+  panel(
+    head(won ? '迎撃完了' : '機体喪失', best ? 'NEW RECORD' : 'SCRAMBLE') +
+      '<strong>' +
+      total +
+      ' PTS</strong>' +
+      line('生存時間', r.time.toFixed(1) + ' s') +
+      line('撃墜数', r.kills) +
+      line('精鋭撃破', r.elites + ' / 6') +
+      line('救助', r.rescues) +
+      line('精密回避', r.perfect) +
+      line('生還ボーナス', won ? 3000 : 0) +
+      foot(
+        home,
+        primary('再挑戦', () => start()),
+      ),
+    'small',
   )
 }
 function ask(msg, yes, no) {
@@ -181,7 +237,9 @@ function difficulty(plus) {
   const choose = (i) => {
     function begin() {
       const settings = s.settings
+      const arcadeBest = s.arcadeBest || 0
       s = plus ? { ...s, level: 0, ng: s.ng + 1, scores: [] } : { ...fresh(), settings }
+      s.arcadeBest = arcadeBest
       s.diff = i
       s.started = true
       persist()
@@ -314,7 +372,7 @@ function brief() {
         'ロール　 /　チャージ長押し　 /　ドライブ',
         [6, 7, 12, 13].map((i) => code(s.settings.keys[i])).join('　'),
       ) +
-      '<p><small>照準を敵に寄せると捕捉。キーボード射撃で自動照準に戻ります。ボス戦では加減速で前後移動できます。</small></p>' +
+      '<p><small>照準を敵に寄せると捕捉。キーボード射撃で自動照準に戻ります。敵弾を引きつけてロールすると1.8秒間、周囲が減速し火力が上昇。緑の救命艇でシールド全回復。ボス戦は加減速で前後移動。</small></p>' +
       foot(
         map,
         primary('出撃', () => start()),
@@ -325,8 +383,12 @@ function brief() {
 function start(checkpoint) {
   show('battle')
   mouse = null
-  f = new Flight(s, c, mode, checkpoint, (type, p) => {
-    sound(type)
+  const loadout =
+    mode === 'scramble'
+      ? { ...fresh(), settings: s.settings, up: [2, 1, 2, 2, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1] }
+      : s
+  f = new Flight(loadout, c, mode, checkpoint, (type, p, weapon) => {
+    sound(type, p, weapon)
     effect(type, p)
   })
   battle(f, 0)
@@ -334,18 +396,89 @@ function start(checkpoint) {
 function resume() {
   show('battle')
 }
+let pose,
+  dirty = false,
+  capturing = false
+function resetLens(boss = false) {
+  pose = {
+    boss,
+    yaw: boss ? 0.23 : -0.63,
+    elevation: boss ? 0.13 : 0.32,
+    zoom: 1,
+    focus: page === 'photo' && pose ? pose.focus : true,
+  }
+  dirty = true
+}
+function photoMode() {
+  battle(f, 0)
+  show('photo')
+  pose = null
+  resetLens()
+  back = () => {
+    if (!capturing) {
+      drag = null
+      battle(f, 0)
+      pause()
+    }
+  }
+  ui.innerHTML =
+    '<section class="photo-tools"><div><strong>PHOTO MODE</strong>　ドラッグで回転　/　ホイールでズーム　/　H で表示切替</div><div class="flex">' +
+    btn('戻る', back) +
+    btn('視点リセット', () => resetLens(pose.boss)) +
+    (f.core
+      ? btn(
+          'ボスを見る',
+          (e) => {
+            resetLens(!pose.boss)
+            e.target.textContent = pose.boss ? '自機を見る' : 'ボスを見る'
+          },
+          'subject',
+        )
+      : '') +
+    (f.s.settings.quality >= 2 && depthAvailable
+      ? btn(
+          '背景ぼかし ON',
+          (e) => {
+            pose.focus = !pose.focus
+            dirty = true
+            e.target.textContent = '背景ぼかし ' + (pose.focus ? 'ON' : 'OFF')
+          },
+          'focus',
+        )
+      : '') +
+    primary('PNG 保存', async () => {
+      if (capturing) return
+      capturing = true
+      toast('撮影中…')
+      try {
+        const size = await capture(f, pose)
+        toast(size + '　PNG を書き出しました')
+      } catch {
+        toast('画像を保存できませんでした')
+      } finally {
+        capturing = false
+      }
+    }) +
+    '</div></section>'
+}
+addEventListener('resize', () => {
+  dirty = true
+})
 function pause() {
   show('pause')
   panel(
     head('一時停止', 'PAUSED') +
       '<div class="list">' +
       primary('戦闘再開', resume) +
+      btn('フォトモード', photoMode) +
       btn('設定・操作方法', () => settings(pause)) +
-      btn('チェックポイントから再開', () => start(f.checkpoint)) +
-      btn('銀河マップへ撤退', () => {
-        persist()
-        map()
-      }) +
+      btn(mode === 'scramble' ? '最初から' : 'チェックポイントから再開', () => start(f.checkpoint)) +
+      (mode === 'scramble'
+        ? btn('タイトルへ撤退', home)
+        : btn('銀河マップへ撤退', () => {
+            persist()
+            map()
+          })) +
       '</div>',
     'small',
   )
@@ -370,6 +503,7 @@ function lost() {
   )
 }
 function victory() {
+  sound('clear')
   show('clear')
   endTime = performance.now() + 2400
   const r = f.r,
@@ -423,6 +557,9 @@ function results() {
         '隠し航路',
         '回避数',
         '追加報酬',
+        '救助',
+        '精鋭撃破',
+        '精密回避',
       ]
         .map((k, i) =>
           line(
@@ -438,6 +575,9 @@ function results() {
               r.hidden,
               r.dodge,
               a.bonus + ' AC',
+              r.rescues,
+              r.elites,
+              r.perfect,
             ][i],
           ),
         )
@@ -504,8 +644,22 @@ function extras() {
 }
 function archive(returnTo) {
   show('archive')
+  audition(null)
   panel(
     head('データベース', 'ARCHIVE') +
+      primary('3D機体ビューア', () => viewer(returnTo, 0)) +
+      '<h3>サウンドトラック</h3><div class="jukebox">' +
+      Object.entries(cues)
+        .map(([id, [name, bpm]]) =>
+          btn('▷　' + name + '　<small>' + bpm + ' BPM</small>', (e) => {
+            audition(id)
+            ui.querySelectorAll('.jukebox button').forEach((b) =>
+              b.classList.toggle('chosen', b === e.target.closest('button')),
+            )
+          }),
+        )
+        .join('') +
+      '</div><br>' +
       '<div class="grid">' +
       Object.entries(crew)
         .map(([k, v]) => '<div><em>' + k + '</em><p>' + v + '</p></div>')
@@ -515,13 +669,68 @@ function archive(returnTo) {
         .map((n, i) =>
           line(
             s.seen.includes(i) ? n + '　弱点 ' + gear[0][i % 3][0] : '未遭遇',
-            i < s.level ? chapters[i][1] : '未解析',
+            i >= 12
+              ? s.seen.includes(i)
+                ? '<small>' + tactics[i - 12] + '</small>'
+                : '未解析'
+              : i < s.level
+                ? chapters[i][1]
+                : '未解析',
           ),
         )
         .join('') +
       foot(returnTo),
   )
 }
+function viewer(returnTo, index) {
+  show('viewer')
+  modelIndex = (index + 34) % 34
+  modelZoom = 1
+  modelAngle = modelIndex ? [0.59, 0.21] : [-0.73, 0.47]
+  const boss = modelIndex > 18,
+    id = boss ? Math.min(11, modelIndex - 19) : modelIndex - 1
+  const label = !modelIndex
+    ? s.ship
+      ? 'AV–02　帰還翼'
+      : 'AV–01　先導翼'
+    : boss
+      ? (s.level > id ? chapters[id][1] : '大型反応　' + pad(id + 1)) +
+        (id === 11 ? '　/　形態 0' + (modelIndex - 29) : '')
+      : s.seen.includes(id)
+        ? enemyNames[id]
+        : '未遭遇機　' + pad(id + 1)
+  const open = (i) => viewer(returnTo, i)
+  panel(
+    head('3D機体ビューア', pad(modelIndex + 1) + '　/　34') +
+      '<div class="tabs">' +
+      ['自機', '敵機', '大型機']
+        .map((name, j) =>
+          btn(name, () => open([0, 1, 19][j]), j === (!modelIndex ? 0 : boss ? 2 : 1) ? 'chosen' : ''),
+        )
+        .join('') +
+      '</div>' +
+      '<h3>' +
+      label +
+      '</h3><p>ドラッグで回転　 /　ホイールで拡大・縮小</p>' +
+      '<div class="tabs">' +
+      btn('‹　前の機体', () => open(modelIndex - 1)) +
+      btn('次の機体　›', () => open(modelIndex + 1)) +
+      '</div>' +
+      foot(
+        () => archive(returnTo),
+        btn('視点を戻す', () => open(modelIndex)),
+      ),
+    'side viewer',
+  )
+}
+addEventListener('wheel', (e) => {
+  if (page === 'photo' && !capturing) {
+    pose.zoom = Math.max(0.53, Math.min(1.92, pose.zoom * Math.exp(-e.deltaY * 0.001)))
+    dirty = true
+  }
+  if (page === 'viewer' && !e.target.closest('section'))
+    modelZoom = Math.max(0.55, Math.min(2, modelZoom * Math.exp(-e.deltaY * 0.001)))
+})
 function refresh(fn) {
   const y = ui.firstChild.scrollTop
   fn()
@@ -668,6 +877,7 @@ function settings(returnTo) {
     again = () => refresh(() => settings(returnTo))
   let content =
     head('設定', 'SYSTEM') +
+    '<p><small>ゲームパッド　左スティックで移動、右で照準　R2 射撃 ／ L2 追尾弾 ／ L1・R1 回避 ／ × 加速 ／ ○ 減速 ／ □ 防御 ／ △ 特殊 ／ ↑ ドライブ ／ ↓ チャージ</small></p>' +
     '<div class="grid">' +
     ['全体音量', '音楽', '効果音', '演出強度', 'マウス感度']
       .map((v, i) => {
@@ -795,12 +1005,13 @@ function settings(returnTo) {
 }
 ui.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-act]')
-  if (b && !b.disabled) callbacks[+b.dataset.act](e)
+  if (b && !b.disabled && !capturing) callbacks[+b.dataset.act](e)
 })
 addEventListener('pointerdown', (e) => {
   init(s.settings)
   if (e.target.closest('button')) sound('click')
-  if (page === 'hangar' && !e.target.closest('section')) drag = [e.clientX, e.clientY]
+  if (['hangar', 'viewer', 'photo'].includes(page) && !e.target.closest('section'))
+    drag = [e.clientX, e.clientY]
   if (page === 'battle') {
     point(e)
     held[e.button === 2 ? 'right' : 'left'] = true
@@ -812,9 +1023,16 @@ function point(e) {
 }
 addEventListener('pointermove', (e) => {
   if (page === 'battle') point(e)
-  if (drag && page === 'hangar') {
-    angle[0] += (e.clientX - drag[0]) * 0.012
-    angle[1] += (e.clientY - drag[1]) * 0.012
+  if (drag && page === 'photo' && !capturing) {
+    pose.yaw -= (e.clientX - drag[0]) * 0.007
+    pose.elevation = Math.max(-1.48, Math.min(1.48, pose.elevation + (e.clientY - drag[1]) * 0.007))
+    drag = [e.clientX, e.clientY]
+    dirty = true
+  }
+  if (drag && ['hangar', 'viewer'].includes(page)) {
+    const pose = page === 'viewer' ? modelAngle : angle
+    pose[0] += (e.clientX - drag[0]) * 0.012
+    pose[1] += (e.clientY - drag[1]) * 0.012
     drag = [e.clientX, e.clientY]
   }
 })
@@ -837,6 +1055,11 @@ addEventListener('keydown', (e) => {
     const y = ui.querySelector('section').scrollTop
     settings(back)
     ui.querySelector('section').scrollTop = y
+    return
+  }
+  if (page === 'photo' && k === 'KeyH' && !e.repeat) {
+    const panel = ui.querySelector('.photo-tools')
+    panel.hidden = !panel.hidden
     return
   }
   if (k === keys[14] && page === 'battle') {
@@ -865,28 +1088,58 @@ let prev = performance.now(),
 function loop(now) {
   const dt = Math.max(0, Math.min(0.12, (now - prev) / 1000))
   prev = now
+  const pad = pollPad()
+  if (pad && !pad.lost && document.hasFocus() && page !== 'battle' && bind < 0) {
+    if (pad.accept || pad.step) init(s.settings)
+    navigate(pad, ui, back)
+  } else if (page === 'battle' && (pad?.pause || pad?.lost)) {
+    pause()
+  }
   if (page === 'battle') {
     const k = s.settings.keys.map((key) => held[key])
     ;['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].forEach((key, i) => {
       if (!s.settings.keys.includes(key)) k[i] ||= held[key]
     })
+    let pointer = mouse
+    if (pad && !pad.lost) {
+      // Merge analog inputs with remapped digital keys.
+      const { x, y } = pad.move
+      k[0] ||= Math.max(0, y)
+      k[1] ||= Math.max(0, -y)
+      k[2] ||= Math.max(0, -x)
+      k[3] ||= Math.max(0, x)
+      if (pad.aim.x || pad.aim.y) pointer = pad.aim
+      else if (pad.actions[10] || pad.actions[11] || pad.actions[12]) pointer = null
+      pad.actions.forEach((pressed, i) => {
+        if (pressed) k[i] = true
+      })
+    }
     k[10] ||= held.left
     k[11] ||= held.right
     const n = Math.ceil(dt * 60)
-    for (let i = 0; i < n; i++) f.tick(dt / n, k, k[10] && !held.left ? null : ray(mouse))
+    for (let i = 0; i < n; i++)
+      f.tick(dt / n, k, held[s.settings.keys[10]] && !held.left ? null : ray(pointer))
     if (f.lock !== lastLock && f.lock && held.right) sound('lock')
     lastLock = f.lock
     battle(f, dt)
-    drawHUD(f, mouse)
-    if (f.end === 'lost') lost()
+    drawHUD(f, pointer)
+    if (f.end && mode === 'scramble') scrambleEnd()
+    else if (f.end === 'lost') lost()
     else if (f.end === 'won') victory()
   } else if (page === 'clear') {
     battle(f, dt * 0.28)
     if (now > endTime) results()
+  } else if (page === 'viewer') menu(s, now / 1000, true, modelAngle, modelIndex, modelZoom)
+  else if (page === 'photo') {
+    if (dirty) {
+      photograph(f, pose)
+      dirty = false
+    }
   } else if (!['pause', 'lost'].includes(page)) menu(s, now / 1000, page === 'hangar', angle)
   if (page === 'ending' && now > sceneDeadline) ui.querySelector('.primary')?.click()
   score(page, c, f)
   requestAnimationFrame(loop)
 }
+addEventListener('score-error', () => toast('楽曲を再生できません。Ogg 対応のブラウザをお使いください'))
 home()
 requestAnimationFrame(loop)
